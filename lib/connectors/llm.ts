@@ -1,14 +1,19 @@
 /**
- * LLM connector — backs agent & Wizard chat through the Vercel AI Gateway.
+ * LLM connector — backs agent & Wizard chat.
  *
- * Mirrors the brain.ts provider shape: a real `gateway` provider (default) that
- * calls the AI SDK with a `"provider/model"` string, plus a `stub` provider
- * (LLM_PROVIDER=stub) that is deterministic and makes NO network call — so the
- * whole agent-chat stack is testable offline. Status stays honest: no
- * AI_GATEWAY_API_KEY ⇒ not_configured, never a fake "connected".
+ * Mirrors the brain.ts provider shape. LLM_PROVIDER picks the backend:
+ *   gateway            (default) the Vercel AI Gateway, `"provider/model"` ids
+ *   openai-compatible  any OpenAI-style /v1 endpoint: OpenAI, OpenRouter, Ollama,
+ *                      LM Studio, a company proxy (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL)
+ *   anthropic          Anthropic's API directly (ANTHROPIC_API_KEY, LLM_MODEL)
+ *   stub               deterministic and makes NO network call — so the whole
+ *                      agent-chat stack is testable offline
+ * Status stays honest: a missing key, URL or model ⇒ not_configured, never a
+ * fake "connected".
  */
 import { z } from 'zod';
-import { CRED_FILES, resolveCred } from '@/lib/creds';
+import type { LanguageModel } from 'ai';
+import { CRED_FILES, resolveCred, safeHttpUrl } from '@/lib/creds';
 import type { ConnectorStatus } from '@/lib/connectors/types';
 
 export type LlmRole = 'system' | 'user' | 'assistant' | 'tool';
@@ -69,19 +74,90 @@ export const stubLlmProvider: LlmProvider = {
   },
 };
 
-export function createGatewayProvider(model: string = DEFAULT_MODEL): LlmProvider {
+/** Fresh .env.local first, then process.env, so a key saved from the UI works without a restart. */
+const env = (name: string): string | undefined => resolveCred(name, [])?.trim() || undefined;
+
+export const LLM_PROVIDERS = ['gateway', 'openai-compatible', 'anthropic', 'stub'] as const;
+
+function providerName(): string {
+  return (env('LLM_PROVIDER') ?? 'gateway').toLowerCase();
+}
+
+/** Where a real (non-stub) provider sends its calls, and what is still missing to do so. */
+type SdkTarget = {
+  name: string;
+  label: string;
+  detail: string;
+  missing: string | null;
+  model(requested?: string): Promise<LanguageModel>;
+};
+
+function sdkTarget(name: string): SdkTarget {
+  if (name === 'openai-compatible') {
+    const baseURL = safeHttpUrl(env('LLM_BASE_URL'));
+    const modelId = env('LLM_MODEL');
+    return {
+      name,
+      label: 'LLM (OpenAI-compatible)',
+      detail: `${baseURL ?? 'LLM_BASE_URL unset'} · model ${modelId ?? 'unset'}`,
+      missing: !baseURL ? 'LLM_BASE_URL (an http(s) URL)' : !modelId ? 'LLM_MODEL' : null,
+      async model() {
+        const { createOpenAICompatible } = await import('@ai-sdk/openai-compatible');
+        return createOpenAICompatible({ name: 'custom', baseURL: baseURL!, apiKey: env('LLM_API_KEY') }).chatModel(modelId!);
+      },
+    };
+  }
+  if (name === 'anthropic') {
+    const apiKey = env('ANTHROPIC_API_KEY');
+    const modelId = env('LLM_MODEL');
+    return {
+      name,
+      label: 'LLM (Anthropic)',
+      detail: `Anthropic API · model ${modelId ?? 'unset'}`,
+      missing: !apiKey ? 'ANTHROPIC_API_KEY' : !modelId ? 'LLM_MODEL' : null,
+      async model() {
+        const { createAnthropic } = await import('@ai-sdk/anthropic');
+        return createAnthropic({ apiKey })(modelId!);
+      },
+    };
+  }
+  if (name === 'gateway') {
+    const key = resolveGatewayKey();
+    return {
+      name,
+      label: 'LLM (Gateway)',
+      detail: `Vercel AI Gateway · default model ${DEFAULT_MODEL}`,
+      missing: key ? null : GATEWAY_KEY,
+      async model(requested) {
+        // Hydrate process.env from the operator's cred files so a key that
+        // exists outside .env.local still works.
+        if (!process.env.AI_GATEWAY_API_KEY) process.env.AI_GATEWAY_API_KEY = key;
+        const { gateway } = await import('ai');
+        return gateway(requested ?? DEFAULT_MODEL);
+      },
+    };
+  }
   return {
-    name: 'gateway',
+    name,
+    label: 'LLM',
+    detail: `unknown LLM_PROVIDER "${name}"`,
+    missing: `a valid LLM_PROVIDER (${LLM_PROVIDERS.join(', ')})`,
+    model: () => Promise.reject(new Error(`unknown LLM_PROVIDER: ${name}`)),
+  };
+}
+
+/** A real provider that calls the AI SDK. Only the gateway honours a per-agent
+ *  `"provider/model"` id (failover, F9); the others always run LLM_MODEL. */
+export function createSdkProvider(name: string = providerName()): LlmProvider {
+  return {
+    name,
     async chat(req) {
-      // Fail fast with an honest message instead of letting the SDK hang —
-      // and hydrate process.env from the operator's cred files so a key that
-      // exists outside .env.local still works.
-      const key = resolveGatewayKey();
-      if (!key) {
-        throw new Error('AI_GATEWAY_API_KEY is not set — add it to .env.local to enable agent chat.');
+      // Fail fast with an honest message instead of letting the SDK hang.
+      const target = sdkTarget(name);
+      if (target.missing) {
+        throw new Error(`${target.missing} is not set — add it to .env.local to enable agent chat.`);
       }
-      if (!process.env.AI_GATEWAY_API_KEY) process.env.AI_GATEWAY_API_KEY = key;
-      const { generateText, tool, stepCountIs, gateway } = await import('ai');
+      const { generateText, tool, stepCountIs } = await import('ai');
       const tools = Object.fromEntries(
         (req.tools ?? []).map((t) => [
           t.name,
@@ -93,7 +169,7 @@ export function createGatewayProvider(model: string = DEFAULT_MODEL): LlmProvide
         .map((m) => ({ role: m.role as 'system' | 'user' | 'assistant', content: m.content }));
 
       const result = await generateText({
-        model: gateway(req.model ?? model),
+        model: await target.model(name === 'gateway' ? req.model : undefined),
         system: req.system,
         messages,
         tools: req.tools?.length ? tools : undefined,
@@ -118,9 +194,9 @@ export function createGatewayProvider(model: string = DEFAULT_MODEL): LlmProvide
 }
 
 export function getLlmProvider(): LlmProvider {
-  const name = process.env.LLM_PROVIDER ?? 'gateway';
+  const name = providerName();
   if (name === 'stub') return stubLlmProvider;
-  return createGatewayProvider();
+  return createSdkProvider(name);
 }
 
 export function chat(req: LlmChatRequest): Promise<LlmChatResult> {
@@ -128,17 +204,14 @@ export function chat(req: LlmChatRequest): Promise<LlmChatResult> {
 }
 
 export async function llmStatus(): Promise<ConnectorStatus> {
-  const base = { id: 'llm', name: 'LLM (Gateway)', kind: 'orchestration' } as const;
-  if (process.env.LLM_PROVIDER === 'stub') {
-    return { ...base, state: 'connected', detail: 'stub provider active (tests)' };
+  const name = providerName();
+  if (name === 'stub') {
+    return { id: 'llm', name: 'LLM (stub)', kind: 'orchestration', state: 'connected', detail: 'stub provider active (tests)' };
   }
-  const key = resolveGatewayKey();
-  if (!key) {
-    return {
-      ...base,
-      state: 'not_configured',
-      detail: 'Set AI_GATEWAY_API_KEY in .env.local to enable agent chat via the Vercel AI Gateway.',
-    };
+  const target = sdkTarget(name);
+  const base = { id: 'llm', name: target.label, kind: 'orchestration' } as const;
+  if (target.missing) {
+    return { ...base, state: 'not_configured', detail: `Set ${target.missing} in .env.local to enable agent chat (${target.detail}).` };
   }
-  return { ...base, state: 'connected', detail: `Vercel AI Gateway · default model ${DEFAULT_MODEL}` };
+  return { ...base, state: 'connected', detail: target.detail };
 }

@@ -147,7 +147,7 @@ export async function buildSystemSetup(db: GladosDb): Promise<SystemSetup> {
       steps: [
         connector('email', 'Primary inbox (IMAP)', 'The single highest-impact key: lights up Comms, Gmail Worker, and Calendar together. Needs the Gmail app password.', 'INBOX_1_PASS'),
         connector('attio', 'Attio (CRM)', 'Read-scoped key by standing rule — flips the Funnel from KB snapshot to live pipeline.', 'ATTIO_API_KEY'),
-        connector('llm', 'AI Gateway (runtime models)', 'Cheap models run the system; Claude builds it. Unblocks agent runtime LLM calls.', 'AI_GATEWAY_API_KEY'),
+        connector('llm', 'Agent chat model', 'Cheap models run the system; Claude builds it. Unblocks agent runtime LLM calls: the AI Gateway key, or LLM_PROVIDER with your own endpoint or Anthropic key.', 'AI_GATEWAY_API_KEY'),
         connector('beehiiv', 'Beehiiv (email list)', 'Real subscriber counts and newsletter issues on /social.', 'BEEHIIV_API_KEY'),
         connector('ghl', 'GoHighLevel', 'Second live source for funnel journeys.', 'GHL_API_KEY'),
         connector('payments', 'Payments (Stripe first)', 'Honest income numbers on /finances.', 'STRIPE_SECRET_KEY'),
